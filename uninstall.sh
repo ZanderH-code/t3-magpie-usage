@@ -37,7 +37,10 @@ from pathlib import Path
 path = Path(os.environ["T3_SETTINGS"]).expanduser()
 data = json.loads(path.read_text(encoding="utf-8"))
 sources = data.get("usageLimitSources", {})
-expected = {"magpieRelay": f"http://127.0.0.1:{os.environ['PORT']}"}
+expected = {
+    "magpieRelay": f"http://127.0.0.1:{os.environ['PORT']}",
+    "magpieQuota": f"http://127.0.0.1:{os.environ['PORT']}/v1/quota",
+}
 removed = []
 for source_id, url in expected.items():
     entry = sources.get(source_id)

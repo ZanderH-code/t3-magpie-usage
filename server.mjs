@@ -2,16 +2,20 @@
 /**
  * Magpie -> T3 Code usage-limit hub shim.
  *
- * T3 Code's "Add hub" speaks the CLIProxyAPI management protocol:
- *   GET  /v0/management/auth-files
- *   POST /v0/management/api-call      { auth_index, method, url, header, data? }
+ * T3 Code supports two usage-limit source protocols:
+ *   1. CLIProxyAPI management protocol (`kind: "cliproxy"`):
+ *        GET  /v0/management/auth-files
+ *        POST /v0/management/api-call    { auth_index, method, url, header, data? }
+ *      Exposes native providers (Claude, Codex) for rich provider-grouped UI,
+ *      pool aggregation, and deduplication against locally signed-in accounts.
+ *   2. Generic HTTP quota protocol (`kind: "http"`, HttpQuotaResponse v1):
+ *        GET  /v1/quota
+ *      Exposes all other enabled Magpie providers that report percentage windows
+ *      (e.g. Copilot, Mistral, OpenCode Go) in a dedicated Magpie card.
+ *
  * Magpie exposes its subscription quotas at:
  *   GET  /v1/magpie/accounts
  *   GET  /v1/magpie/quotas
- *
- * One source exposes only providers T3 supports natively: Claude and Codex.
- * Other Magpie providers are intentionally left out so their quotas cannot be
- * misrepresented as Antigravity or disrupt T3's provider-grouped UI.
  *
  * Read-only; it never writes to Magpie.
  */
@@ -217,6 +221,139 @@ function authFilesFor(accounts) {
     });
 }
 
+function httpQuotaKind(name) {
+  const text = String(name ?? "").toLowerCase();
+  if (/30\s*day|month/.test(text)) return "monthly";
+  if (/7\s*day|7\s*d\b|week/.test(text)) return "weekly";
+  if (/5\s*hour|5\s*h\b|session|hour/.test(text)) return "session";
+  return "other";
+}
+
+function httpQuotaWindowLabel(window) {
+  const base = String(window?.name ?? "").trim() || "Quota";
+  const display = typeof window?.display === "string" ? window.display.trim() : "";
+  if (display && !/^(unknown|unlimited)$/i.test(display)) {
+    return `${base} (${display})`;
+  }
+  if (
+    typeof window?.amount === "number" &&
+    Number.isFinite(window.amount) &&
+    typeof window?.limit === "number" &&
+    Number.isFinite(window.limit) &&
+    window.limit > 0 &&
+    String(window.unit ?? "").toUpperCase() === "USD"
+  ) {
+    return `${base} ($${window.amount.toFixed(2)} / $${window.limit})`;
+  }
+  return base;
+}
+
+function httpQuotaProviderName(account, quota) {
+  const fromQuota = typeof quota?.name === "string" ? quota.name.trim() : "";
+  if (fromQuota) return fromQuota;
+  return String(account.provider ?? "Provider")
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((part) => part[0].toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
+function isMaskedKey(value) {
+  const text = String(value ?? "").trim();
+  return text.length > 0 && /(?:…|\.{3})/.test(text) && !/\s/.test(text);
+}
+
+function httpQuotaAccountsFor(accounts, quotas) {
+  const groups = new Map();
+  for (const account of accounts) {
+    if (MAIN_PROVIDERS.has(account.provider) || account.on === false) continue;
+    const quota = matchQuota(account, quotas);
+    if (!quota) continue;
+    const windows = [];
+    for (const window of quota.windows ?? []) {
+      if (window?.unlimited === true || window?.text === true) continue;
+      const used = usedPercent(window);
+      if (used === null) continue;
+      const rawName = String(window?.name ?? "").trim() || "quota";
+      const reset = resetsAt(window);
+      windows.push({
+        rawName,
+        kind: httpQuotaKind(rawName),
+        label: httpQuotaWindowLabel(window),
+        usedPercent: Math.round(used * 100) / 100,
+        ...(reset ? { resetsAt: reset } : {})
+      });
+    }
+    if (windows.length === 0) continue;
+    const providerKey = String(account.provider);
+    if (!groups.has(providerKey)) {
+      groups.set(providerKey, {
+        providerName: httpQuotaProviderName(account, quota),
+        entries: []
+      });
+    }
+    groups.get(providerKey).entries.push({ account, windows });
+  }
+
+  const result = [];
+  for (const [providerKey, group] of groups.entries()) {
+    const { providerName, entries } = group;
+    const seenWindowIds = new Set();
+    const multi = entries.length > 1;
+    const mergedWindows = [];
+
+    for (const { account, windows } of entries) {
+      const rawLabel = accountLabel(account);
+      const acctTag =
+        rawLabel &&
+        !isMaskedKey(rawLabel) &&
+        rawLabel.toLowerCase() !== providerName.toLowerCase()
+          ? rawLabel
+          : "";
+      for (const window of windows) {
+        const label = multi && acctTag ? `${acctTag} · ${window.label}` : window.label;
+        const slugBase = (multi && acctTag ? `${acctTag}-${window.rawName}` : window.rawName)
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-+|-+$/g, "") || "quota";
+        let windowId = slugBase;
+        let suffix = 2;
+        while (seenWindowIds.has(windowId)) {
+          windowId = `${slugBase}-${suffix}`;
+          suffix += 1;
+        }
+        seenWindowIds.add(windowId);
+        mergedWindows.push({
+          id: windowId,
+          kind: window.kind,
+          label,
+          usedPercent: window.usedPercent,
+          ...(window.resetsAt ? { resetsAt: window.resetsAt } : {})
+        });
+      }
+    }
+
+    let label = providerName;
+    if (!multi) {
+      const singleLabel = accountLabel(entries[0].account);
+      if (
+        singleLabel &&
+        !isMaskedKey(singleLabel) &&
+        singleLabel.toLowerCase() !== providerName.toLowerCase()
+      ) {
+        label = `${providerName} · ${singleLabel}`;
+      }
+    }
+
+    result.push({
+      id: multi ? `magpie:${providerKey}` : `magpie:${providerKey}:${entries[0].account.id}`,
+      label,
+      windows: mergedWindows
+    });
+  }
+  return result;
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const path = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`).pathname;
@@ -228,7 +365,18 @@ const server = http.createServer(async (req, res) => {
         magpie: MAGPIE_URL,
         accounts: accounts.length,
         quotas: quotas.length,
-        supportedAccounts: authFilesFor(accounts).length
+        supportedAccounts: authFilesFor(accounts).length,
+        httpQuotaAccounts: httpQuotaAccountsFor(accounts, quotas).length
+      });
+    }
+
+    if (path === "/v1/quota") {
+      if (req.method !== "GET") return json(res, 405, { error: "method not allowed" });
+      if (!authOk(req)) return json(res, 401, { error: "unauthorized" });
+      const [accounts, quotas] = await Promise.all([getAccounts(), getQuotas()]);
+      return json(res, 200, {
+        version: 1,
+        accounts: httpQuotaAccountsFor(accounts, quotas)
       });
     }
 

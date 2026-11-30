@@ -52,7 +52,10 @@ path = Path(sys.argv[1]).expanduser()
 data = json.loads(path.read_text(encoding="utf-8"))
 sources = data.get("usageLimitSources", {})
 port = sys.argv[2]
-expected = {"magpieRelay": f"http://127.0.0.1:{port}"}
+expected = {
+    "magpieRelay": f"http://127.0.0.1:{port}",
+    "magpieQuota": f"http://127.0.0.1:{port}/v1/quota",
+}
 for source_id, url in expected.items():
     current = sources.get(source_id)
     if current and current.get("url") != url:
@@ -98,15 +101,16 @@ from pathlib import Path
 path = Path(os.environ["T3_SETTINGS"]).expanduser()
 data = json.loads(path.read_text(encoding="utf-8"))
 sources = data.setdefault("usageLimitSources", {})
-for source_id, label, suffix in (
-    ("magpieRelay", "Magpie", ""),
+for source_id, kind, label, suffix in (
+    ("magpieRelay", "cliproxy", "Magpie", ""),
+    ("magpieQuota", "http", "Magpie", "/v1/quota"),
 ):
     current = sources.get(source_id)
     url = f"http://127.0.0.1:{os.environ['PORT']}{suffix}"
     if current and current.get("url") != url:
         raise SystemExit(f"Refusing to replace existing T3 source '{source_id}' ({current.get('url')}). Rename or remove that entry first.")
     sources[source_id] = {
-        "kind": "cliproxy",
+        "kind": kind,
         "label": label,
         "url": url,
         "managementKey": os.environ["MANAGEMENT_KEY"],
